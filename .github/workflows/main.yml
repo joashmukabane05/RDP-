@@ -1,0 +1,141 @@
+name: Windows RDP via Tailscale (Secure)
+on:
+  workflow_dispatch:
+    inputs:
+      session_duration:
+        description: 'Session duration in minutes (max 360)'
+        required: false
+        default: '180'
+        type: string
+
+jobs:
+  rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    steps:
+    # -------------------------------
+    # 1. Checkout repository
+    # -------------------------------
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    # -------------------------------
+    # 2. Generate Secure Random Password
+    # -------------------------------
+    - name: Generate Secure Password
+      id: generate_password
+      run: |
+        # Generate a secure random password
+        Add-Type -AssemblyName 'System.Web'
+        $password = [System.Web.Security.Membership]::GeneratePassword(16, 4)
+        # Store in output (masked in logs)
+        echo "::add-mask::$password"
+        echo "RDP_PASSWORD=$password" >> $env:GITHUB_OUTPUT
+        Write-Host "Secure password generated (hidden in logs)"
+
+    # -------------------------------
+    # 3. Enable Remote Desktop (RDP)
+    # -------------------------------
+    - name: Enable RDP
+      run: |
+        reg add "HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server" /v fDenyTSConnections /t REG_DWORD /d 0 /f
+        Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+        Write-Host "RDP enabled successfully"
+
+    # -------------------------------
+    # 4. Create RDP User with Secure Password
+    # -------------------------------
+    - name: Create RDP User
+      run: |
+        $username = "rdpuser"
+        $password = "${{ steps.generate_password.outputs.RDP_PASSWORD }}"
+        
+        net user $username $password /add
+        net localgroup administrators $username /add
+        
+        # Set password to never expire
+        wmic useraccount where "name='$username'" set PasswordExpires=FALSE
+        
+        Write-Host "User created: $username"
+        Write-Host "Password: $password"
+      env:
+        USERNAME: rdpuser
+
+    # -------------------------------
+    # 5. Install Tailscale
+    # -------------------------------
+    - name: Install Tailscale
+      run: |
+        Write-Host "Downloading Tailscale..."
+        Invoke-WebRequest "https://pkgs.tailscale.com/stable/tailscale-ipn-setup.exe" -OutFile "tailscale.exe"
+        
+        Write-Host "Installing Tailscale..."
+        Start-Process -Wait "tailscale.exe" "/quiet"
+        
+        Write-Host "Tailscale installed successfully"
+
+    # -------------------------------
+    # 6. Authenticate Tailscale
+    # -------------------------------
+    - name: Start Tailscale
+      run: |
+        Write-Host "Connecting to Tailscale network..."
+        tailscale up --authkey $Env:TAILSCALE_AUTH_KEY --accept-routes --hostname "github-runner-$Env:GITHUB_RUN_ID"
+        
+        Start-Sleep -Seconds 10
+        
+        # Get Tailscale IP
+        $ip = tailscale ip -4
+        $ip6 = tailscale ip -6
+        
+        Write-Host ""
+        Write-Host "============================================"
+        Write-Host "  RDP CONNECTION DETAILS"
+        Write-Host "============================================"
+        Write-Host "Username:       rdpuser"
+        Write-Host "Password:       ${{ steps.generate_password.outputs.RDP_PASSWORD }}"
+        Write-Host "IPv4:           $ip"
+        Write-Host "IPv6:           $ip6"
+        Write-Host "Hostname:       github-runner-$Env:GITHUB_RUN_ID"
+        Write-Host "Session will run for: ${{ github.event.inputs.session_duration || '180' }} minutes"
+        Write-Host "============================================"
+        Write-Host ""
+      env:
+        TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+
+    # -------------------------------
+    # 7. Display System Information
+    # -------------------------------
+    - name: System Information
+      run: |
+        Write-Host "System Information:"
+        Write-Host "OS: $(Get-ComputerInfo | Select-Object -ExpandProperty OsName)"
+        Write-Host "CPU: $(Get-WmiObject Win32_Processor | Select-Object -ExpandProperty Name)"
+        Write-Host "RAM: $([math]::Round((Get-WmiObject Win32_ComputerSystem).TotalPhysicalMemory/1GB, 2)) GB"
+        Write-Host "Disk: $(Get-PSDrive C | Select-Object -ExpandProperty Free | ForEach-Object {[math]::Round($_/1GB, 2)}) GB free"
+
+    # -------------------------------
+    # 8. Keep Runner Alive
+    # -------------------------------
+    - name: Keep Alive
+      run: |
+        $duration = [int]"${{ github.event.inputs.session_duration || '180' }}"
+        $endTime = (Get-Date).AddMinutes($duration)
+        
+        Write-Host "RDP session is active. Keeping alive until $(Get-Date $endTime -Format 'yyyy-MM-dd HH:mm:ss')"
+        Write-Host "Press Ctrl+C in GitHub Actions UI to terminate early"
+        Write-Host ""
+        
+        $counter = 0
+        while ((Get-Date) -lt $endTime) {
+          $remaining = [math]::Round(($endTime - (Get-Date)).TotalMinutes, 1)
+          
+          if ($counter % 12 -eq 0) {  # Every hour
+            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Session alive - $remaining minutes remaining"
+          }
+          
+          Start-Sleep -Seconds 300  # 5 minutes
+          $counter++
+        }
+        
+        Write-Host "Session duration reached. Shutting down..."
